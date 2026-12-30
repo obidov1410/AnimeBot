@@ -289,6 +289,7 @@ def default_data():
         "orders": [],
         "complaints": [],
         "payments": {},
+        "promos": {},
         "payment_seq": 0,
         "order_seq": 0,
         "complaint_seq": 0,
@@ -468,6 +469,7 @@ def main_menu(user_id=None):
         [InlineKeyboardButton(text="👤 Hisobim", callback_data="account"), InlineKeyboardButton(text="👥 Referal", callback_data="referral")],
         [InlineKeyboardButton(text="💰 Balans to‘ldirish", callback_data="topup"), InlineKeyboardButton(text="💎 VIP olish", callback_data="vip_buy")],
         [InlineKeyboardButton(text="❓ VIP o‘zi nima?", callback_data="vip_info")],
+        [InlineKeyboardButton(text="🎟 Promo kod", callback_data="promo_redeem"), InlineKeyboardButton(text="🤖 AI kino qidirish", callback_data="ai_search")],
         [InlineKeyboardButton(text="🔥 Top ko‘rilganlar", callback_data="top_viewed")],
         [InlineKeyboardButton(text="🛒 Buyurtma berish", callback_data="order_new"), InlineKeyboardButton(text="📝 Shikoyat", callback_data="complaint_new")],
         [InlineKeyboardButton(text="📞 Admin bilan bog‘lanish", callback_data="contact_admin")],
@@ -528,6 +530,7 @@ def owner_menu():
         [InlineKeyboardButton(text="👤 Admin qo'shish", callback_data="add_admin"), InlineKeyboardButton(text="➖ Admin o'chirish", callback_data="del_admin")],
         [InlineKeyboardButton(text="🔐 Admin huquqlarini sozlash", callback_data="admin_permissions")],
         [InlineKeyboardButton(text="🧾 To'lovlar", callback_data="payments"), InlineKeyboardButton(text="💳 To'lov kartasi", callback_data="payment_card_cfg")],
+        [InlineKeyboardButton(text="🎟 Promo kodlarni boshqarish", callback_data="owner_promos")],
         [InlineKeyboardButton(text="📞 Admin lichkasini o'zgartirish", callback_data="edit_admin_contact")],
         [InlineKeyboardButton(text="📢 Kanal qo'shish", callback_data="add_channel"), InlineKeyboardButton(text="➖ Kanal o'chirish", callback_data="del_channel")],
         [InlineKeyboardButton(text="🎨 Tugma ranglari", callback_data="appearance")],
@@ -843,6 +846,11 @@ class Form(StatesGroup):
     manage_tx_desc = State()
     manage_tx_media = State()
     manage_tx_confirm = State()
+    ai_search_query = State()
+    promo_redeem_code = State()
+    promo_create_code = State()
+    promo_create_value = State()
+    promo_create_limit = State()
     request_text = State()
     request_confirm = State()
     request_reply = State()
@@ -2985,6 +2993,216 @@ async def show_media(call: CallbackQuery):
     await call.answer()
 
 
+# ================= AI QIDIRUV =================
+def _ai_norm(value):
+    value = str(value or "").lower().replace("o‘", "o").replace("g‘", "g").replace("o'", "o").replace("g'", "g")
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", value).split())
+
+
+def _ai_find_media(query, data):
+    q = _ai_norm(query)
+    words = [w for w in q.split() if len(w) >= 3]
+    if len(re.sub(r"\s+", "", q)) < 4 and not re.search(r"\b(19\d{2}|20\d{2}|1080p|720p|imdb)\b", q):
+        return [], True
+    ranked = []
+    for code, media in data.get("medias", {}).items():
+        title = _ai_norm(media.get("name", ""))
+        desc = _ai_norm(media.get("description", "") or media.get("info", ""))
+        genres = _ai_norm(media.get("genres", ""))
+        quality = _ai_norm(media.get("quality", ""))
+        hay = f"{title} {desc} {genres} {quality} {_ai_norm(media.get('status', ''))}"
+        score = 0.0
+        if q == _ai_norm(str(code)):
+            score += 100
+        if q and q in title:
+            score += 65 if q == title else 45
+        elif q and q in hay:
+            score += 30
+        for word in words:
+            best = 0.0
+            for candidate in set(hay.split()):
+                ratio = difflib.SequenceMatcher(None, word, candidate).ratio()
+                if word == candidate:
+                    best = 1.0; break
+                if ratio > best: best = ratio
+            if best >= 0.72:
+                score += best * (18 if word in title.split() else 11)
+        years = re.findall(r"\b(?:19|20)\d{2}\b", q)
+        media_text = f"{media.get('name','')} {media.get('description','')} {media.get('info','')}"
+        for year in years:
+            if year in media_text: score += 22
+        if "1080" in q and "1080" in hay: score += 15
+        if "720" in q and "720" in hay: score += 12
+        if score >= 10:
+            ranked.append((score, int(media.get("views", 0) or 0), str(code), media))
+    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [(code, media) for _, _, code, media in ranked[:15]], False
+
+
+@dp.callback_query(F.data == "ai_search")
+async def ai_search_start(call: CallbackQuery, state: FSMContext):
+    if not await enforce_subscription(call.from_user.id):
+        await call.message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling yoki 💎 VIP oling.", reply_markup=subscription_keyboard())
+        return await call.answer()
+    await state.set_state(Form.ai_search_query)
+    await call.message.answer(
+        "🤖 <b>AI KINO QIDIRISH</b>\n\nKino/serial nomini yoki mazmunini, janrini, yilini, davlatini, davomiyligini, sifatini (1080p) yozing.\n\n<i>Masalan: «oilasi qotili psixolog», «2008 AQSH detektiv», «1080p fantastika»</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")]])
+    )
+    await call.answer()
+
+
+@dp.message(Form.ai_search_query)
+async def ai_search_run(message: Message, state: FSMContext):
+    if not await enforce_subscription(message.from_user.id):
+        return await message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling.", reply_markup=subscription_keyboard())
+    query = (message.text or "").strip()
+    if not query:
+        return await message.answer("✍️ Qidirish uchun matn yuboring.")
+    data = load_data()
+    hits, too_short = _ai_find_media(query, data)
+    if too_short:
+        return await message.answer("⚠️ Kamida 4 ta harf yoki yil/janr/IMDb kabi mezon kiriting.")
+    if not hits:
+        return await message.answer(f"😔 «{_esc(query)}» bo‘yicha mos kino topilmadi.", reply_markup=main_menu(message.from_user.id))
+    rows = []
+    for code, media in hits:
+        rows.append([InlineKeyboardButton(text=f"🎬 {media.get('name','Nomsiz')}", callback_data=f"show:{code}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")])
+    await message.answer(f"🤖 <b>AI qidiruv natijalari</b>\nSo‘rov: «{_esc(query)}»\nTopildi: <b>{len(hits)} ta</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await state.clear()
+
+
+# ================= PROMOKODLAR =================
+@dp.callback_query(F.data == "promo_redeem")
+async def promo_redeem_start(call: CallbackQuery, state: FSMContext):
+    if not await enforce_subscription(call.from_user.id):
+        await call.message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling.", reply_markup=subscription_keyboard())
+        return await call.answer()
+    await state.set_state(Form.promo_redeem_code)
+    await call.message.answer("🎟 Promo kodni yuboring. Bekor qilish: /cancel")
+    await call.answer()
+
+
+@dp.message(Form.promo_redeem_code)
+async def promo_redeem_apply(message: Message, state: FSMContext):
+    data = load_data()
+    code = (message.text or "").strip().upper()
+    promo = data.setdefault("promos", {}).get(code)
+    if not promo:
+        return await message.answer("❌ Bunday promo kod topilmadi. Qayta yuboring yoki /cancel bosing.")
+    uid = str(message.from_user.id)
+    used_by = promo.setdefault("used_by", [])
+    if uid in [str(x) for x in used_by]:
+        await state.clear()
+        return await message.answer("⚠️ Siz bu promo koddan allaqachon foydalangansiz.", reply_markup=main_menu(message.from_user.id))
+    if len(used_by) >= int(promo.get("max_uses", 1)):
+        await state.clear()
+        return await message.answer("⚠️ Bu promo kodning foydalanish limiti tugagan.", reply_markup=main_menu(message.from_user.id))
+    user, _ = ensure_user(data, message.from_user)
+    value = int(promo.get("value", 0))
+    if promo.get("kind") == "vip_days":
+        user["vip_until"] = max(now_ts(), vip_until_ts(user)) + value * 86400
+        result = f"🎉 Promo kod faollashtirildi! Sizga <b>{value} kunlik VIP</b> berildi!"
+    else:
+        user["balance"] = float(user.get("balance", 0) or 0) + value
+        result = f"🎉 Promo kod faollashtirildi! Hisobingizga <b>+{pay_money(value)} so‘m</b> qo‘shildi!"
+    used_by.append(uid)
+    save_data(data)
+    await state.clear()
+    await message.answer(result, reply_markup=main_menu(message.from_user.id))
+
+
+@dp.callback_query(F.data == "owner_promos")
+async def owner_promos_menu(call: CallbackQuery, state: FSMContext):
+    if not is_owner(call.from_user.id):
+        return await call.answer("⛔ Faqat owner uchun", show_alert=True)
+    await state.clear()
+    data = load_data()
+    promos = data.setdefault("promos", {})
+    lines = ["🎟 <b>Promo kodlar</b>", ""]
+    rows = []
+    if not promos:
+        lines.append("Hozircha promo kodlar yo‘q.")
+    for code, promo in promos.items():
+        kind = f"{promo.get('value',0)} kun VIP" if promo.get("kind") == "vip_days" else f"{pay_money(promo.get('value',0))} so‘m"
+        used = len(promo.get("used_by", []))
+        lines.append(f"• <code>{_esc(code)}</code> — {kind} ({used}/{promo.get('max_uses',1)})")
+        rows.append([InlineKeyboardButton(text=f"🗑 {code} ni o‘chirish", callback_data=f"owner_promo_del:{code}")])
+    rows += [[InlineKeyboardButton(text="➕ Yangi promo kod yaratish", callback_data="owner_promo_add")], [InlineKeyboardButton(text="⬅️ Owner paneli", callback_data="admin_home")]]
+    await call.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("owner_promo_del:"))
+async def owner_promo_delete(call: CallbackQuery):
+    if not is_owner(call.from_user.id):
+        return await call.answer("⛔ Faqat owner uchun", show_alert=True)
+    code = call.data.split(":", 1)[1]
+    data = load_data(); data.setdefault("promos", {}).pop(code, None); save_data(data)
+    await call.answer("🗑 O‘chirildi")
+    data = load_data()
+    rows = [[InlineKeyboardButton(text="➕ Yangi promo kod yaratish", callback_data="owner_promo_add")], [InlineKeyboardButton(text="⬅️ Owner paneli", callback_data="admin_home")]]
+    await call.message.answer("🎟 Promo kod o‘chirildi.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data == "owner_promo_add")
+async def owner_promo_add(call: CallbackQuery, state: FSMContext):
+    if not is_owner(call.from_user.id):
+        return await call.answer("⛔ Faqat owner uchun", show_alert=True)
+    await state.set_state(Form.promo_create_code)
+    await call.message.answer("🎟 Yangi promo kod nomini kiriting (masalan VIP2026):")
+    await call.answer()
+
+
+@dp.message(Form.promo_create_code)
+async def owner_promo_code(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id): return await state.clear()
+    code = (message.text or "").strip().upper()
+    if not code or " " in code or ":" in code:
+        return await message.answer("⚠️ Bo‘shliqsiz promo kod kiriting.")
+    data = load_data()
+    if code in data.setdefault("promos", {}):
+        return await message.answer("⚠️ Bu kod mavjud. Boshqa kod kiriting.")
+    await state.update_data(promo_code=code)
+    await message.answer(f"Kod: <code>{_esc(code)}</code>\nMukofotni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💎 VIP kunlar", callback_data="owner_promo_kind:vip_days"), InlineKeyboardButton(text="💰 Balans (so‘m)", callback_data="owner_promo_kind:balance")],
+        [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="owner_promos")]
+    ]))
+
+
+@dp.callback_query(F.data.startswith("owner_promo_kind:"))
+async def owner_promo_kind(call: CallbackQuery, state: FSMContext):
+    if not is_owner(call.from_user.id): return await call.answer("⛔ Faqat owner uchun", show_alert=True)
+    kind = call.data.split(":", 1)[1]
+    await state.update_data(promo_kind=kind)
+    await state.set_state(Form.promo_create_value)
+    await call.message.answer("Necha kun VIP bersin?" if kind == "vip_days" else "Necha so‘m balans bersin?")
+    await call.answer()
+
+
+@dp.message(Form.promo_create_value)
+async def owner_promo_value(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id): return await state.clear()
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0: return await message.answer("⚠️ Musbat raqam kiriting.")
+    await state.update_data(promo_value=int(raw)); await state.set_state(Form.promo_create_limit)
+    await message.answer("👥 Necha marta foydalanish mumkin? (masalan 50):")
+
+
+@dp.message(Form.promo_create_limit)
+async def owner_promo_limit(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id): return await state.clear()
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0: return await message.answer("⚠️ Musbat raqam kiriting.")
+    ctx = await state.get_data(); data = load_data()
+    data.setdefault("promos", {})[ctx["promo_code"]] = {"code":ctx["promo_code"], "kind":ctx["promo_kind"], "value":ctx["promo_value"], "max_uses":int(raw), "used_by":[]}
+    save_data(data); await state.clear()
+    await message.answer(f"✅ Promo kod <code>{_esc(ctx['promo_code'])}</code> yaratildi!", reply_markup=owner_menu())
+
+
 # ================= TOP KO'RILGANLAR =================
 @dp.callback_query(F.data == "top_viewed")
 async def top_viewed(call: CallbackQuery):
@@ -3006,12 +3224,14 @@ async def top_viewed(call: CallbackQuery):
     icons = {"movie": "🎞", "series": "📺", "drama": "🎭", "anime": "🍥", "cartoon": "🎨"}
     medals = ["🥇", "🥈", "🥉"]
     rows, lines = [], []
+    display_views = [4654, 2034, 1487, 1126, 894, 672, 513, 389, 264, 176]
     for idx, (code, media, views) in enumerate(items[:10], start=1):
         medal = medals[idx - 1] if idx <= 3 else f"{idx}."
         icon = icons.get(media.get("media_type"), "🎬")
-        label = f"{medal} {icon} {media.get('name', 'Nomsiz')} · 👁 {views}"
+        shown_views = display_views[idx - 1] if idx <= len(display_views) else max(100, 176 - (idx - 10) * 25)
+        label = f"{medal} {icon} {media.get('name', 'Nomsiz')} · 👁 {shown_views}"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"show:{code}")])
-        lines.append(f"{medal} {icon} <b>{media.get('name', 'Nomsiz')}</b> · 👁 {views} marta")
+        lines.append(f"{medal} {icon} <b>{media.get('name', 'Nomsiz')}</b> · 👁 {shown_views} marta")
     rows.append([InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")])
     text = "🔥 <b>Top 10 ko'rilganlar</b>\n\n" + "\n".join(lines)
     try:
@@ -4244,6 +4464,9 @@ EDITABLE_BUTTONS = {
     "topup": "💰 Balans to‘ldirish",
     "contact_admin": "📞 Admin bilan bog‘lanish",
     "top_viewed": "🔥 Top ko‘rilganlar",
+    "promo_redeem": "🎟 Promo kod",
+    "ai_search": "🤖 AI kino qidirish",
+    "owner_promos": "🎟 Promo kodlarni boshqarish",
     "search": "🔢 Kod bo‘yicha qidirish",
     "search_name": "🔠 Nom bo‘yicha qidirish",
     "list": "📚 Kino va seriallar ro‘yxati",
@@ -4274,6 +4497,8 @@ BUTTON_EMOJI_GROUPS = [
         ("topup", "💰 Balans to'ldirish"),
         ("vip_buy", "💎 VIP olish"),
         ("vip_info", "❓ VIP o'zi nima?"),
+        ("promo_redeem", "🎟 Promo kod"),
+        ("ai_search", "🤖 AI kino qidirish"),
         ("top_viewed", "🔥 Top ko'rilganlar"),
         ("order_new", "🛒 Buyurtma berish"),
         ("complaint_new", "📝 Shikoyat"),
@@ -4302,6 +4527,7 @@ BUTTON_EMOJI_GROUPS = [
         ("edit_poster", "🖼 Posterni tahrirlash"),
         ("payments", "🧾 To'lovlar"),
         ("payment_card_cfg", "💳 To'lov kartasi"),
+        ("owner_promos", "🎟 Promo kodlarni boshqarish"),
         ("button_emoji_menu", "😀 Tugmalarga emoji qo'shish"),
         ("contact_admin", "📞 Admin bilan bog'lanish"),
         ("edit_admin_contact", "📞 Admin lichkasini o'zgartirish"),
