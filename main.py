@@ -179,6 +179,13 @@ PAYMENT_CARD_HOLDER_ENV = os.getenv("PAYMENT_CARD_HOLDER", "").strip()
 PAYMENT_CARD_BANK_ENV = os.getenv("PAYMENT_CARD_BANK", "").strip()
 # media postlari saqlanadigan kanal ID sini STORAGE_CHANNEL_ID environment variable orqali berish mumkin.
 CHANNEL_ID = os.getenv("STORAGE_CHANNEL_ID", "").strip()
+OMDB_API_KEYS = [os.getenv(f"OMDB_API_KEY_{i}", "").strip() for i in range(1, 4)]
+# Eski sozlama bilan moslik: OMDB_API_KEY ham birinchi kalit sifatida qabul qilinadi.
+if not OMDB_API_KEYS[0]:
+    OMDB_API_KEYS[0] = os.getenv("OMDB_API_KEY", "").strip()
+OMDB_API_KEYS = list(dict.fromkeys(key for key in OMDB_API_KEYS if key))
+AI_CACHE_CHANNEL_ID = os.getenv("AI_CACHE_CHANNEL_ID", "").strip()
+AI_QUERY_MAX_LENGTH = 250
 
 def get_backup_channel_id():
     """Owner panelidagi kanal sozlamasi ENV qiymatidan ustun turadi."""
@@ -290,6 +297,8 @@ def default_data():
         "complaints": [],
         "payments": {},
         "promos": {},
+        "ai_cache": {},
+        "ai_usage": {},
         "payment_seq": 0,
         "order_seq": 0,
         "complaint_seq": 0,
@@ -1961,7 +1970,8 @@ async def vip_info_callback(call: CallbackQuery):
         "🎬 720p–1080p sifatdagi videolar (manbada mavjud bo‘lsa)\n"
         "🔓 Majburiy kanallarga obunasiz kirish\n"
         "📤 Kontentni ulashish imkoniyati\n"
-        "♥️ Sevimlilar va ▶️ Davom ettirish\n\n"
+        "♥️ Sevimlilar va ▶️ Davom ettirish\n"
+        "🤖 AI kino qidirish: kuniga 6 ta so‘rov (oddiy foydalanuvchida 3 ta)\n♻️ Bir xil kino qidiruvlari umumiy keshdan olinadi, API limiti tejaladi\n\n"
         f"💎 VIP narxi: oyiga {price:,} so‘m".replace(",", " ")
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -3041,14 +3051,125 @@ def _ai_find_media(query, data):
     return [(code, media) for _, _, code, media in ranked[:15]], False
 
 
+def _ai_normalize_query(value: str) -> str:
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return re.sub(r"[^\w]+", " ", value, flags=re.UNICODE).strip()
+
+
+def _ai_daily_limit(user_id: int, data: dict) -> tuple[int, int, str]:
+    """Kunlik limit: oddiy foydalanuvchi 3, VIP 6; Toshkent sanasi bo'yicha."""
+    day = datetime.now(timezone(timedelta(hours=5))).strftime("%Y-%m-%d")
+    vip = is_vip_user(user_id, data)
+    limit = 6 if vip else 3
+    usage = data.setdefault("ai_usage", {}).setdefault(str(user_id), {})
+    if usage.get("date") != day:
+        usage.clear()
+        usage.update({"date": day, "count": 0})
+    return int(usage.get("count", 0)), limit, day
+
+
+async def _omdb_lookup(query: str) -> list[dict]:
+    """OMDb kalitlarini navbat bilan ishlatadi; limit/xato bo'lsa keyingisiga o'tadi."""
+    if not OMDB_API_KEYS:
+        raise RuntimeError("OMDB_KEYS_NOT_CONFIGURED")
+    timeout = aiohttp.ClientTimeout(total=18)
+    last_error = ""
+    for key_index, api_key in enumerate(OMDB_API_KEYS, start=1):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get("https://www.omdbapi.com/", params={"apikey": api_key, "s": query, "page": 1}) as resp:
+                    payload = await resp.json(content_type=None)
+                if payload.get("Response") != "True":
+                    err = str(payload.get("Error", ""))
+                    if any(term in err.casefold() for term in ("limit", "key", "disabled", "invalid")):
+                        last_error = err
+                        logging.warning("OMDb API key %s ishlamadi: %s; keyingisiga o'tiladi", key_index, err)
+                        continue
+                    return []
+                results = []
+                for item in payload.get("Search", [])[:8]:
+                    imdb_id = item.get("imdbID")
+                    if not imdb_id:
+                        continue
+                    async with session.get("https://www.omdbapi.com/", params={"apikey": api_key, "i": imdb_id, "plot": "short"}) as resp:
+                        detail = await resp.json(content_type=None)
+                    if detail.get("Response") != "True":
+                        err = str(detail.get("Error", ""))
+                        if any(term in err.casefold() for term in ("limit", "key", "disabled", "invalid")):
+                            last_error = err
+                            raise RuntimeError("OMDB_KEY_EXHAUSTED")
+                        continue
+                    results.append({k: detail.get(k, "") for k in ("Title", "Year", "Type", "Genre", "Country", "Runtime", "Plot", "imdbRating", "Poster", "imdbID", "Director", "Actors")})
+                return results
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc) == "OMDB_KEY_EXHAUSTED":
+                continue
+            last_error = str(exc)
+            logging.warning("OMDb API key %s so'rovida xato: %s", key_index, exc)
+            continue
+    raise RuntimeError("OMDB_ALL_KEYS_EXHAUSTED: " + last_error)
+
+
+def _ai_cached_results(query: str, data: dict):
+    """Bir xil nomning yozilish variantlari uchun avvalgi natijani qayta ishlatadi."""
+    cache = data.setdefault("ai_cache", {})
+    key = _ai_normalize_query(query)
+    if key in cache and isinstance(cache[key].get("results"), list):
+        return cache[key]["results"]
+    # Keshda saqlangan kino nomlari bo'yicha ham moslikni tekshiramiz.
+    q_tokens = set(key.split())
+    if not q_tokens:
+        return None
+    best = None
+    best_score = 0.0
+    for entry in cache.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("results"), list):
+            continue
+        candidates = [_ai_normalize_query(entry.get("query", ""))]
+        candidates += [_ai_normalize_query(x.get("Title", "")) for x in entry["results"] if isinstance(x, dict)]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            c_tokens = set(candidate.split())
+            score = len(q_tokens & c_tokens) / max(1, len(q_tokens | c_tokens))
+            if candidate == key or key in candidate or candidate in key:
+                score = max(score, 0.96)
+            if score > best_score:
+                best_score, best = score, entry.get("results", [])
+    return best if best_score >= 0.82 else None
+
+
+async def _ai_cache_store(query: str, results: list[dict]):
+    data = load_data()
+    key = _ai_normalize_query(query)
+    data.setdefault("ai_cache", {})[key] = {"query": query, "results": results, "saved_at": now_ts()}
+    save_data(data)
+    # Kanal — keshning zaxira nusxasi; asosiy tezkor o'qish data.json ichidan.
+    if AI_CACHE_CHANNEL_ID:
+        try:
+            raw = json.dumps({"query": query, "results": results}, ensure_ascii=False, indent=2)
+            digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+            document = BufferedInputFile(raw.encode("utf-8"), filename=f"ai_cache_{digest}.json")
+            await bot.send_document(
+                chat_id=AI_CACHE_CHANNEL_ID,
+                document=document,
+                caption=f"🤖 AI kino kesh arxivi: {_esc(query[:180])}",
+            )
+        except Exception as exc:
+            logging.warning("AI cache kanaliga yozilmadi: %s", exc)
+
+
 @dp.callback_query(F.data == "ai_search")
 async def ai_search_start(call: CallbackQuery, state: FSMContext):
     if not await enforce_subscription(call.from_user.id):
         await call.message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling yoki 💎 VIP oling.", reply_markup=subscription_keyboard())
         return await call.answer()
+    data = load_data()
+    used, limit, _ = _ai_daily_limit(call.from_user.id, data)
     await state.set_state(Form.ai_search_query)
     await call.message.answer(
-        "🤖 <b>AI KINO QIDIRISH</b>\n\nKino/serial nomini yoki mazmunini, janrini, yilini, davlatini, davomiyligini, sifatini (1080p) yozing.\n\n<i>Masalan: «oilasi qotili psixolog», «2008 AQSH detektiv», «1080p fantastika»</i>",
+        f"🤖 <b>AI KINO QIDIRISH</b>\n\nKino nomi yoki tavsifini yuboring. Masalan: <i>Doomsday, 2008</i>.\n\n"
+        f"📊 Bugungi limit: <b>{used}/{limit}</b>\n✍️ So‘rov {AI_QUERY_MAX_LENGTH} ta belgidan oshmasin. Bekor qilish: /cancel",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")]])
     )
     await call.answer()
@@ -3056,23 +3177,110 @@ async def ai_search_start(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.ai_search_query)
 async def ai_search_run(message: Message, state: FSMContext):
-    if not await enforce_subscription(message.from_user.id):
-        return await message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling.", reply_markup=subscription_keyboard())
     query = (message.text or "").strip()
+    if query.casefold() == "/cancel":
+        await state.clear()
+        return await message.answer("❎ AI qidiruv bekor qilindi.", reply_markup=main_menu(message.from_user.id))
     if not query:
-        return await message.answer("✍️ Qidirish uchun matn yuboring.")
+        return await message.answer("✍️ Kino nomi yoki qisqa tavsif yuboring.")
+    if len(query) > AI_QUERY_MAX_LENGTH:
+        return await message.answer(f"⚠️ So‘rov juda uzun. Eng ko‘pi {AI_QUERY_MAX_LENGTH} ta belgi bo‘lishi mumkin.")
+    if not await enforce_subscription(message.from_user.id):
+        await state.clear()
+        return await message.answer("🔒 Avval majburiy kanallarga obuna bo‘ling.", reply_markup=subscription_keyboard())
+
     data = load_data()
-    hits, too_short = _ai_find_media(query, data)
-    if too_short:
-        return await message.answer("⚠️ Kamida 4 ta harf yoki yil/janr/IMDb kabi mezon kiriting.")
-    if not hits:
-        return await message.answer(f"😔 «{_esc(query)}» bo‘yicha mos kino topilmadi.", reply_markup=main_menu(message.from_user.id))
+    used, limit, day = _ai_daily_limit(message.from_user.id, data)
+    if used >= limit:
+        await state.clear()
+        return await message.answer(f"⏳ Bugungi AI qidiruv limitingiz tugadi ({limit}/{limit}). Ertaga yana foydalanishingiz mumkin.", reply_markup=main_menu(message.from_user.id))
+
+    cache_key = _ai_normalize_query(query)
+    cached_results = _ai_cached_results(query, data)
+    from_cache = cached_results is not None
+    try:
+        if from_cache:
+            results = cached_results
+        else:
+            results = await _omdb_lookup(query)
+            await _ai_cache_store(query, results)
+    except Exception as exc:
+        logging.exception("OMDb qidiruv xatosi")
+        if "OMDB_KEYS_NOT_CONFIGURED" in str(exc):
+            return await message.answer("⚙️ OMDb API kalitlari sozlanmagan. Bot egasi OMDB_API_KEY_1, OMDB_API_KEY_2 va OMDB_API_KEY_3 ni server Environment bo‘limiga kiritsin.")
+        if "OMDB_ALL_KEYS_EXHAUSTED" in str(exc):
+            return await message.answer("⏸ Hozircha AI rejimi faol emas. API limitlari tugagan yoki kalitlar vaqtincha ishlamayapti. Keyinroq qayta urinib ko‘ring.", reply_markup=main_menu(message.from_user.id))
+        return await message.answer("⚠️ Kino bazasiga ulanib bo‘lmadi. Birozdan keyin qayta urinib ko‘ring.")
+
+    # Cache'dan topilgan bo'lsa ham foydalanuvchining kunlik foydalanish limiti hisoblanadi.
+    data = load_data()
+    usage = data.setdefault("ai_usage", {}).setdefault(str(message.from_user.id), {"date": day, "count": 0})
+    if usage.get("date") != day:
+        usage.update({"date": day, "count": 0})
+    usage["count"] = int(usage.get("count", 0)) + 1
+    save_data(data)
+
+    hits, _ = _ai_find_media(query, data)
+    bot_by_title = {}
+    for code, media in data.get("medias", {}).items():
+        norm_title = _ai_normalize_query(media.get("name", ""))
+        if norm_title:
+            bot_by_title[norm_title] = (code, media)
+
+    lines = ["🤖 <b>AI qidiruv natijalari</b>", f"So‘rov: <b>{_esc(query)}</b>", "♻️ Keshdan olindi — API ishlatilmadi." if from_cache else "🌐 OMDb bazasidan olindi."]
     rows = []
-    for code, media in hits:
-        rows.append([InlineKeyboardButton(text=f"🎬 {media.get('name','Nomsiz')}", callback_data=f"show:{code}")])
+    bot_matches = []
+    for code, media in hits[:5]:
+        bot_matches.append((code, media))
+    if bot_matches:
+        lines.append("\n<b>🎬 Botdagi mavjud kontent:</b>")
+        for code, media in bot_matches:
+            rows.append([InlineKeyboardButton(text=f"▶️ {media.get('name','Kontent')}", callback_data=f"show:{code}")])
+
+    if results:
+        lines.append("\n<b>🌍 Kino ma’lumotlari:</b>")
+        for item in results[:5]:
+            title = item.get("Title", "Noma’lum")
+            year = item.get("Year", "")
+            lines.append(f"\n🎞 <b>{_esc(title)} ({_esc(year)})</b>\n🎭 {_esc(item.get('Genre','—'))}\n🌎 {_esc(item.get('Country','—'))} | ⏱ {_esc(item.get('Runtime','—'))}\n⭐ IMDb: {_esc(item.get('imdbRating','N/A'))}\n📝 {_esc(item.get('Plot','Ma’lumot yo‘q'))}")
+    if not bot_matches:
+        lines.append("\n😔 Hozircha bu kino botda topilmadi. Xohlasangiz, uni buyurtmalar jildiga qo‘shib qo‘yaman.")
+        await state.update_data(ai_order_query=query, ai_order_results=results[:3])
+        rows.append([InlineKeyboardButton(text="🛒 Ha, buyurtma berish", callback_data="ai_order_yes"), InlineKeyboardButton(text="Yo‘q", callback_data="ai_order_no")])
     rows.append([InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")])
-    await message.answer(f"🤖 <b>AI qidiruv natijalari</b>\nSo‘rov: «{_esc(query)}»\nTopildi: <b>{len(hits)} ta</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    # FSM ma'lumotini saqlab qolamiz: foydalanuvchi buyurtmani tasdiqlasa callback o'qiydi.
+    await state.set_state(None)
+    await message.answer("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data == "ai_order_yes")
+async def ai_order_yes(call: CallbackQuery, state: FSMContext):
+    ctx = await state.get_data()
+    query = (ctx.get("ai_order_query") or "").strip()
+    if not query:
+        return await call.answer("Buyurtma ma’lumoti topilmadi. Qidiruvni qayta bajaring.", show_alert=True)
+    data = load_data()
+    data["order_seq"] = int(data.get("order_seq", 0) or 0) + 1
+    rid = data["order_seq"]
+    data.setdefault("orders", []).append({"id": rid, "uid": call.from_user.id, "name": call.from_user.full_name, "username": call.from_user.username or "", "text": query, "at": now_ts(), "status": "new", "source": "ai_search"})
+    save_data(data)
     await state.clear()
+    await call.message.edit_text(f"✅ Buyurtmangiz qabul qilindi!\n🎬 {_esc(query)}\n🔖 Raqam: <b>#{rid}</b>")
+    note = (f"🛒 <b>AI orqali yangi buyurtma</b> #{rid}\n👤 {_esc(call.from_user.full_name)}\n🆔 <code>{call.from_user.id}</code>\n\n🎬 {_esc(query)}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✍️ Javob berish", callback_data=f"reqreply:order:{rid}")]])
+    for admin_id in _request_recipients(data):
+        try:
+            await bot.send_message(admin_id, note, reply_markup=kb)
+        except Exception as exc:
+            logging.info("AI buyurtma xabari yuborilmadi: %s", exc)
+    await call.answer("Buyurtma yuborildi")
+
+
+@dp.callback_query(F.data == "ai_order_no")
+async def ai_order_no(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text("❎ Buyurtma bekor qilindi.")
+    await call.answer()
 
 
 # ================= PROMOKODLAR =================
@@ -3088,8 +3296,12 @@ async def promo_redeem_start(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.promo_redeem_code)
 async def promo_redeem_apply(message: Message, state: FSMContext):
+    raw_text = (message.text or "").strip()
+    if raw_text.casefold() == "/cancel":
+        await state.clear()
+        return await message.answer("❎ Promo kod kiritish bekor qilindi.", reply_markup=main_menu(message.from_user.id))
     data = load_data()
-    code = (message.text or "").strip().upper()
+    code = raw_text.upper()
     promo = data.setdefault("promos", {}).get(code)
     if not promo:
         return await message.answer("❌ Bunday promo kod topilmadi. Qayta yuboring yoki /cancel bosing.")
