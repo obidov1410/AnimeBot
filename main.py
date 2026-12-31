@@ -586,12 +586,12 @@ async def send_start(message: Message, tg_user=None):
 def main_menu(user_id=None):
     # Foydalanuvchi yuborgan namunadagi joylashuv; mavjud funksiyalar olib tashlanmaydi.
     rows = [
-        [InlineKeyboardButton(text="🤖 AI kino qidiruv", callback_data="ai_search")],
         [InlineKeyboardButton(text="🔎 Anime va Kino izlash", callback_data="search_menu")],
         [InlineKeyboardButton(text="👤 Hisobim", callback_data="account"), InlineKeyboardButton(text="👥 Referal", callback_data="referral")],
         [InlineKeyboardButton(text="💰 Balans to‘ldirish", callback_data="topup"), InlineKeyboardButton(text="💎 VIP olish", callback_data="vip_buy")],
         [InlineKeyboardButton(text="❓ VIP o‘zi nima?", callback_data="vip_info")],
         [InlineKeyboardButton(text="🔥 Top ko‘rilganlar", callback_data="top_viewed")],
+        [InlineKeyboardButton(text="🤖 AI kino qidiruv", callback_data="ai_search")],
         [InlineKeyboardButton(text="🛒 Buyurtma berish", callback_data="order_new"), InlineKeyboardButton(text="📝 Shikoyat", callback_data="complaint_new")],
         [InlineKeyboardButton(text="📞 Admin bilan bog‘lanish", callback_data="contact_admin")],
         [InlineKeyboardButton(text="📖 Qo‘llanma", callback_data="guide")],
@@ -606,10 +606,10 @@ def main_reply_keyboard():
 
 def search_menu(user_id=None):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🤖 AI kino qidiruv", callback_data="ai_search")],
         [InlineKeyboardButton(text="🔢 Kod bo'yicha izlash", callback_data="search"), InlineKeyboardButton(text="🔠 Nom bo'yicha izlash", callback_data="search_name")],
         [InlineKeyboardButton(text="🎞 Kinolar ro'yxati", callback_data="category_list:movie"), InlineKeyboardButton(text="📺 Seriallar ro'yxati", callback_data="category_list:series")],
         [InlineKeyboardButton(text="🍥 Anime ro'yxati", callback_data="category_list:anime"), InlineKeyboardButton(text="🎨 Multfilmlar ro'yxati", callback_data="category_list:cartoon")],
+        [InlineKeyboardButton(text="🤖 AI kino qidiruv", callback_data="ai_search")],
         [InlineKeyboardButton(text="⬅️ Orqaga", callback_data="home")],
     ])
 
@@ -1269,6 +1269,22 @@ async def require_subscription_message(message: Message) -> bool:
 # /cancel barcha holatlardan oldin turadi: aks holda holat handlerlari uni oddiy matn deb o'qiydi.
 _USER_STATES = (Form.search_code, Form.search_name, Form.topup_amount, Form.topup_receipt,
                 Form.request_text, Form.request_confirm, Form.ai_query)
+
+
+@dp.message(Command("aitest"), F.from_user.id == OWNER_ID)
+async def ai_test_command(message: Message, state: FSMContext):
+    await state.clear()
+    names = ", ".join(sorted(n for n in os.environ if "OMDB" in n.upper())) or "yo'q"
+    lines = ["🤖 <b>AI holati</b>", f"Env'dagi OMDB o'zgaruvchilari: {_esc(names)}", f"O'qilgan kalitlar: {len(OMDB_KEYS)} ta"]
+    if OMDB_KEYS:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            for key, name in OMDB_KEYS.items():
+                lines.append(f"• {_esc(name)} (…{key[-3:]}): {await omdb_probe(session, key)}")
+    else:
+        lines.append("❌ Render → Environment'ga OMDB_API_KEY_1, OMDB_API_KEY_2, OMDB_API_KEY_3 qo'shib, qayta deploy qiling.")
+    lines.append("Gemini: " + ("bor" if GEMINI_API_KEY else "yo'q (ixtiyoriy)"))
+    lines.append("Kesh kanali: " + ("sozlangan" if AI_CACHE_CHANNEL_ID else "yo'q"))
+    await message.answer("\n".join(lines))
 
 
 @dp.message(Command("cancel"))
@@ -4966,11 +4982,19 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
 
 
-def _load_omdb_keys() -> list:
-    raw = [os.getenv(f"OMDB_API_KEY{suffix}", "") for suffix in ("", "_1", "_2", "_3")]
-    raw += os.getenv("OMDB_API_KEYS", "").split(",")
-    cleaned = (key.strip().strip('"').strip("'") for key in raw)
-    return list(dict.fromkeys(key for key in cleaned if key))
+def _load_omdb_keys() -> dict:
+    """{kalit: env nomi}. Nomida OMDB bor har qanday o'zgaruvchidan o'qiydi."""
+    def natural(name):
+        return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name.upper())]
+    found = {}
+    for name in sorted((n for n in os.environ if "OMDB" in n.upper()), key=natural):
+        for part in re.split(r"[,;\s]+", os.environ[name]):
+            part = part.strip("\"'")
+            if "apikey=" in part.lower():  # xatdagi to'liq havola qo'yilgan bo'lsa
+                part = re.split("apikey=", part, flags=re.I)[1].split("&")[0]
+            if re.fullmatch(r"[A-Za-z0-9]{2,40}", part):
+                found.setdefault(part, name)
+    return found
 
 
 OMDB_KEYS = _load_omdb_keys()
@@ -5016,7 +5040,7 @@ async def omdb_request(session, params: dict) -> dict:
             logging.warning("OMDb %s-kalit limiti tugadi", number)
             continue
         if status == 401 or "api key" in error.casefold():
-            OMDB_BLOCKED[key] = now_ts() + 3600
+            OMDB_BLOCKED[key] = now_ts() + 300
             logging.error("OMDb %s-kalit ishlamayapti: %s", number, error)
             continue
         if status >= 500:
@@ -5386,6 +5410,29 @@ def _ai_limit_reply(tg_user):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _ai_off_text(tg_user) -> str:
+    text = screen("ai_off", name=display_name(tg_user))
+    return text + ("\n\nSababini ko'rish: /aitest" if is_owner(tg_user.id) else "")
+
+
+async def omdb_probe(session, key: str) -> str:
+    try:
+        async with session.get("https://www.omdbapi.com/", params={"i": "tt3896198", "apikey": key}) as resp:
+            payload = await resp.json(content_type=None)
+        error = str(payload.get("Error", ""))
+        ok = payload.get("Response") == "True"
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError) as exc:
+        return f"⚠️ OMDb'ga ulanib bo'lmadi ({type(exc).__name__})"
+    if ok:
+        OMDB_BLOCKED.pop(key, None)
+        return "✅ ishlayapti"
+    if "limit" in error.casefold():
+        return "⏳ bugungi limiti tugagan"
+    if "invalid api key" in error.casefold():
+        return "❌ kalit noto'g'ri yoki emaildagi aktivlashtirish havolasi bosilmagan"
+    return f"❌ {_esc(error)}"
+
+
 @dp.callback_query(F.data == "ai_search")
 async def ai_search_start(call: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -5396,7 +5443,7 @@ async def ai_search_start(call: CallbackQuery, state: FSMContext):
         await send_html(call.message, screen("subscription", name=display_name(call.from_user)), subscription_keyboard())
         return await call.answer()
     if not OMDB_KEYS:
-        await send_html(call.message, screen("ai_off", name=display_name(call.from_user)), main_menu(uid))
+        await send_html(call.message, _ai_off_text(call.from_user), main_menu(uid))
         return await call.answer()
     if ai_left(uid) <= 0:
         await send_html(call.message, *_ai_limit_reply(call.from_user))
@@ -5437,7 +5484,7 @@ async def ai_query_message(message: Message, state: FSMContext):
         await state.clear()
     except AiUnavailable:
         await state.clear()
-        await send_html(message, screen("ai_off", name=display_name(message.from_user)), main_menu(uid))
+        await send_html(message, _ai_off_text(message.from_user), main_menu(uid))
     except AiTemporaryError as exc:
         logging.warning("AI vaqtinchalik xato: %s", exc)
         await message.answer("⚠️ Hozir javob ololmadim. Birozdan keyin qayta yuboring yoki /cancel.")
@@ -5966,7 +6013,7 @@ async def main():
         from aiogram.types import BotCommandScopeChat
         user_commands = [BotCommand(command="start", description="Botni boshlash"), BotCommand(command="ref", description="Referal havola va qoidalar")]
         await bot.set_my_commands(user_commands)
-        owner_commands = user_commands + [BotCommand(command="owner", description="Owner paneli"), BotCommand(command="admin", description="Admin paneli"), BotCommand(command="backup", description="Zaxira olish")]
+        owner_commands = user_commands + [BotCommand(command="owner", description="Owner paneli"), BotCommand(command="admin", description="Admin paneli"), BotCommand(command="backup", description="Zaxira olish"), BotCommand(command="aitest", description="AI kalitlarini tekshirish")]
         await bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(chat_id=OWNER_ID))
         for admin_id in set(ADMIN_IDS + [int(x) for x in data.get("admins", []) if str(x).isdigit()]):
             if admin_id and admin_id != OWNER_ID:
