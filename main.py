@@ -5361,6 +5361,11 @@ def ai_left(user_id: int) -> int:
     return max(0, ai_limit(user_id) - used)
 
 
+AI_WARNING = ("\n\n⚠️ <b>Diqqat:</b> har bir yuborgan xabaringiz limitdan 1 ta ayiradi. "
+              "Kinodan boshqa mavzuda yozsangiz ham, /cancel bossangiz ham limit qaytmaydi. "
+              "Shuning uchun o'ylab yozing.")
+
+
 def ai_count_use(tg_user):
     if is_owner(tg_user.id):  # owner test qilishi uchun cheklanmaydi
         return
@@ -5370,6 +5375,17 @@ def ai_count_use(tg_user):
         user["ai_day"], user["ai_used"] = ai_today(), 0
     user["ai_used"] = int(user.get("ai_used", 0)) + 1
     save_data(data)
+
+
+def ai_refund_use(tg_user):
+    """Bot aybi bilan javob berilmasa, ayirilgan urinishni qaytaradi."""
+    if is_owner(tg_user.id):
+        return
+    data = load_data()
+    user, _ = ensure_user(data, tg_user)
+    if user.get("ai_day") == ai_today() and int(user.get("ai_used", 0)) > 0:
+        user["ai_used"] = int(user["ai_used"]) - 1
+        save_data(data)
 
 
 # ---------------- botdagi kontent bilan solishtirish ----------------
@@ -5428,7 +5444,7 @@ def movie_card(movie: dict, others: list) -> str:
 
 
 async def ai_answer(message: Message, state: FSMContext, wanted: dict, alive) -> bool:
-    """Natijani chiqaradi va shundagina limitdan 1 ta ayiradi. /cancel bo'lsa False."""
+    """Natijani chiqaradi. /cancel bo'lsa False. Limit xabar qabul qilinganda ayirilgan."""
     user = message.from_user
     title = str(wanted.get("title") or "")[:100]
     year = str(wanted.get("year") or "")[:4]
@@ -5460,7 +5476,7 @@ async def ai_answer(message: Message, state: FSMContext, wanted: dict, alive) ->
                 found.add(callback)
         similar = [item for item in similar if item[0] not in found]
 
-    # Odam /cancel bosgan bo'lsa hech narsa chiqarmaymiz va limit ayirmaymiz.
+    # Odam /cancel bosgan bo'lsa hech narsa chiqarmaymiz (limit qaytarilmaydi).
     if not await alive():
         return False
 
@@ -5472,7 +5488,6 @@ async def ai_answer(message: Message, state: FSMContext, wanted: dict, alive) ->
             await message.answer_photo(shown["poster"], caption=card)
         except Exception:
             await message.answer(card)
-    ai_count_use(user)
     footer = ("" if is_owner(user.id) else f"\n\n📊 Bugun qoldi: {ai_left(user.id)}/{ai_limit(user.id)}")
 
     if strict:
@@ -5557,7 +5572,7 @@ async def ai_search_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(Form.ai_query)
     await state.update_data(ai_sid=str(time.time_ns()), ai_history=[])
     await send_html(call.message, screen("ai_prompt", name=display_name(call.from_user), how=how,
-                                         max=AI_MAX_CHARS, left=ai_left(uid), limit=ai_limit(uid)))
+                                         max=AI_MAX_CHARS, left=ai_left(uid), limit=ai_limit(uid)) + AI_WARNING)
     await call.answer()
 
 
@@ -5591,6 +5606,9 @@ async def ai_query_message(message: Message, state: FSMContext):
         return await message.answer("⏳ Bugun AI'ga juda ko'p xabar yozildi. Ertaga urinib ko'ring.", reply_markup=main_menu(uid))
     user["ai_messages"] += 1
     save_data(data)
+    # Limit Gemini/OMDb'ga murojaatdan OLDIN ayiriladi: /cancel uni qaytarmaydi.
+    ai_count_use(message.from_user)
+    AI_BUSY.add(uid)
 
     saved = await state.get_data()
     sid = saved.get("ai_sid")
@@ -5599,7 +5617,6 @@ async def ai_query_message(message: Message, state: FSMContext):
         return (await state.get_state() == Form.ai_query.state
                 and (await state.get_data()).get("ai_sid") == sid)
 
-    AI_BUSY.add(uid)
     waiting = None
     try:
         waiting = await message.answer("🤖 O'ylayapman...")
@@ -5609,6 +5626,9 @@ async def ai_query_message(message: Message, state: FSMContext):
             system = AI_CHAT_PROMPT
             if sum(1 for c in history if c["role"] == "user") >= AI_MAX_TURNS:
                 system += "\nSavol berma: hozir action=search qilib, eng yaxshi taxminingni ber."
+            elif not is_owner(uid) and ai_left(uid) <= 0:
+                system += ("\nBu odamning oxirgi urinishi. Gap kino haqida bo'lsa savol berma, "
+                           "action=search qilib eng yaxshi taxminingni ber.")
             answer = await gemini_json(system, history)
         else:
             answer = {"action": "search", "title": text}
@@ -5621,15 +5641,28 @@ async def ai_query_message(message: Message, state: FSMContext):
             reply = str(answer.get("reply") or "Yana biror tafsilot ayta olasizmi?")[:1500]
             history.append({"role": "model", "parts": [{"text": json.dumps(answer, ensure_ascii=False)}]})
             await state.update_data(ai_history=history[-12:])
-            await message.answer(f"🤖 {_esc(reply)}\n\nChiqish: /cancel")
+            if is_owner(uid):
+                await message.answer(f"🤖 {_esc(reply)}\n\nChiqish: /cancel")
+            elif ai_left(uid) > 0:
+                await message.answer(f"🤖 {_esc(reply)}\n\n📊 Bugun qoldi: {ai_left(uid)}/{ai_limit(uid)}\n"
+                                     "Chiqish: /cancel")
+            else:
+                await state.clear()
+                await message.answer(f"🤖 {_esc(reply)}")
+                await send_html(message, *_ai_limit_reply(message.from_user))
     except AiUnavailable:
+        ai_refund_use(message.from_user)
         if await alive():
             await state.clear()
             await send_html(message, _ai_off_text(message.from_user), main_menu(uid))
     except AiTemporaryError as exc:
+        ai_refund_use(message.from_user)
         logging.warning("AI vaqtinchalik xato: %s", exc)
         if await alive():
             await message.answer("⚠️ Hozir javob ololmadim, limitingiz ayirilmadi. Qayta yuboring yoki /cancel.")
+    except Exception:
+        ai_refund_use(message.from_user)
+        raise
     finally:
         AI_BUSY.discard(uid)
         if waiting:
