@@ -494,6 +494,12 @@ SCREENS = {
     "ai_limit": ("🤖 AI: limit tugadi",
         "⏳ Bugungi AI limitingiz tugadi ({limit} marta). Ertaga yana urinib ko'ring."),
     "ai_off": ("🤖 AI: faol emas", "😴 AI rejimi hozircha faol emas."),
+    "promo_prompt": ("🎟 Promokod: so'rov", "🎟 Promokodni yozing.\nBekor qilish: /cancel"),
+    "promo_success": ("🎟 Promokod: qabul qilindi", "✅ Promokod qabul qilindi!\n{reward}"),
+    "promo_invalid": ("🎟 Promokod: topilmadi", "❌ Bunday promokod yo‘q."),
+    "promo_used": ("🎟 Promokod: ishlatilgan", "ℹ️ Siz bu promokodni ishlatgansiz."),
+    "promo_finished": ("🎟 Promokod: tugagan", "😕 Bu promokodning limiti tugagan."),
+    "promo_off": ("🎟 Promokod: o'chirilgan", "🎟 Promokod funksiyasi o‘chirilgan."),
 }
 
 # Kichik shriftda ko'chirib yozilgan {ɴᴀᴍᴇ} ham {name} deb tanilsin.
@@ -736,9 +742,44 @@ def episode_keyboard(code: str, episodes: dict, catalog_key=None, catalog_item=N
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def custom_emoji_html(message: Message) -> str:
+    """Matnni HTML'ga o'giradi, faqat premium emojini saqlaydi (qatorlarga bo'lsa ham buzilmaydi)."""
+    text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities or []
+    raw = text.encode("utf-16-le")  # Telegram offsetlari UTF-16 birliklarida
+    out, pos = [], 0
+    for entity in sorted((e for e in entities if e.type == "custom_emoji"), key=lambda e: e.offset):
+        start, end = entity.offset * 2, (entity.offset + entity.length) * 2
+        out.append(_esc(raw[pos:start].decode("utf-16-le"), quote=False))
+        out.append(f'<tg-emoji emoji-id="{entity.custom_emoji_id}">{raw[start:end].decode("utf-16-le")}</tg-emoji>')
+        pos = end
+    out.append(_esc(raw[pos:].decode("utf-16-le"), quote=False))
+    return "".join(out)
+
+
+def truncate_html(value: str, limit: int = 1024) -> str:
+    """Ko'rinadigan matnni limitgacha qisqartiradi; teglar sanalmaydi va ochiq qolmaydi."""
+    out, opened, used = [], [], 0
+    for token in re.findall(r"<[^<>]+>|&#?\w+;|.", value, flags=re.S):
+        if len(token) > 2 and token.startswith("<"):
+            name = re.match(r"</?([\w-]+)", token)
+            if name and token.startswith("</"):
+                if opened and opened[-1] == name.group(1):
+                    opened.pop()
+            elif name:
+                opened.append(name.group(1))
+        else:
+            size = 1 if token.startswith("&") else len(token.encode("utf-16-le")) // 2
+            if used + size > limit:
+                break
+            used += size
+        out.append(token)
+    return "".join(out) + "".join(f"</{name}>" for name in reversed(opened))
+
+
 def media_title_html(code: str, media: dict) -> str:
     """Kino/serial nomiga alohida oddiy yoki Premium emoji qo'shadi."""
-    name = str(media.get("name", ""))
+    name = str(media.get("name_html") or media.get("name", ""))
     try:
         value = str(load_data().get("settings", {}).get("media_emojis", {}).get(str(code)) or "").strip()
     except Exception:
@@ -758,17 +799,13 @@ def media_caption(code: str, media: dict) -> str:
     base = f"{kind}: <b>{media_title_html(code, media)}</b>\n\n🔢 Kod: <code>{code}</code>\n📺 Fasllar: {len(seasons)}\n🎞 Qismlar: {total_episodes}"
     if media_has_vip(media):
         base += "\n💎 Ba'zi fasl/qismlar VIP uchun"
-    if media.get("status"):
-        base += f"\n📊 Holati: {media['status']}"
-    if media.get("quality"):
-        base += f"\n🎥 Sifati: {media['quality']}"
-    if media.get("genres"):
-        base += f"\n🎭 Janri: {media['genres']}"
-    if media.get("voice"):
-        base += f"\n🎙 Ovoz: {media['voice']}"
+    icons = media.get("icons") or {}
+    for field, icon, label in (("status", "📊", "Holati"), ("quality", "🎥", "Sifati"), ("genres", "🎭", "Janri"), ("voice", "🎙", "Ovoz")):
+        if media.get(field):
+            base += f"\n{icons.get(field) or icon} {label}: {media[field]}"
     if description:
         base += "\n\n" + description
-    return base[:1024]
+    return truncate_html(base)
 
 
 def vip_until_ts(user: dict) -> int:
@@ -892,10 +929,20 @@ async def send_media_card(chat_id: int, code: str, media: dict):
     season_data = seasons.get(first_season, {"episodes": media.get("episodes", {})})
     markup = episode_keyboard(code, season_data.get("episodes", {}), user_id=chat_id, season=("choose" if len(season_keys) > 1 else first_season), media=media)
     poster = media.get("poster_file_id")
-    if poster:
-        await bot.send_photo(chat_id, poster, caption=caption, reply_markup=markup)
-    else:
-        await bot.send_message(chat_id, caption, reply_markup=markup)
+
+    async def deliver(text):
+        if poster:
+            await bot.send_photo(chat_id, poster, caption=text, reply_markup=markup)
+        else:
+            await bot.send_message(chat_id, text, reply_markup=markup)
+
+    try:
+        await deliver(caption)
+    except TelegramBadRequest as exc:
+        if "<tg-emoji" not in caption:
+            raise
+        logging.warning("Premium emojili karta yuborilmadi: %s", exc)
+        await deliver(re.sub(r"</?tg-emoji[^>]*>", "", caption))
     record_view(code)
 
 
@@ -3080,6 +3127,28 @@ async def show_media(call: CallbackQuery):
 
 
 # ================= TOP KO'RILGANLAR =================
+TOP_START_VIEWS = [4875, 3962, 3217, 2689, 2143, 1568, 1093, 687, 362, 145]  # 1-o'rindan 10-o'ringacha
+
+
+def shown_views(media: dict) -> int:
+    """Ekranda ko'rinadigan son: boshlang'ich qo'shimcha + haqiqiy ko'rishlar."""
+    return int(media.get("views", 0) or 0) + int(media.get("views_boost", 0) or 0)
+
+
+def seed_top_views(data: dict):
+    """Bo'sh qolgan boshlang'ich sonlarni eng ko'p ko'rilgan kontentlarga bir marta beradi."""
+    medias = data.get("medias", {}).values()
+    used = {m.get("views_seed") for m in medias}
+    free = [n for n in TOP_START_VIEWS if n not in used]
+    waiting = sorted((m for m in medias if not m.get("views_seed")),
+                     key=lambda m: (-int(m.get("views", 0) or 0), m.get("name", "").casefold()))
+    for media, number in zip(waiting, free):
+        media["views_seed"] = number
+        media["views_boost"] = number - int(media.get("views", 0) or 0)
+    if waiting and free:
+        save_data(data)
+
+
 @dp.callback_query(F.data == "top_viewed")
 async def top_viewed(call: CallbackQuery):
     data = load_data()
@@ -3088,9 +3157,10 @@ async def top_viewed(call: CallbackQuery):
     if not await enforce_subscription(call.from_user.id):
         await call.message.answer("🔒 Avval majburiy kanallarga obuna bo'ling yoki 💎 VIP oling.", reply_markup=subscription_keyboard())
         return await call.answer()
+    seed_top_views(data)
     items = []
     for code, media in data.get("medias", {}).items():
-        views = int(media.get("views", 0) or 0)
+        views = shown_views(media)
         if views <= 0 or not media_available_for_user(call.from_user.id, media, data):
             continue
         items.append((str(code), media, views))
@@ -3193,7 +3263,8 @@ async def media_name(message: Message, state: FSMContext):
     name = (message.text or "").strip()
     if not name:
         return await message.answer("✍️ Kontent nomini matn ko'rinishida yuboring:")
-    await state.update_data(new_name=name)
+    name_html = custom_emoji_html(message).strip()
+    await state.update_data(new_name=name, new_name_html=name_html if "<tg-emoji" in name_html else "")
     await state.set_state(Form.media_info)
     await message.answer(
         "🖼 Endi poster rasmi va ma'lumotini yuboring.\n"
@@ -3212,7 +3283,7 @@ async def media_info(message: Message, state: FSMContext):
     description = ""
     forwarded_record = None
     origin = getattr(message, "forward_origin", None)
-    if origin and getattr(origin, "type", "") == "channel":
+    if origin and getattr(origin, "type", "") == "channel" and not message.photo:
         source_chat = getattr(origin, "chat", None)
         source_message_id = getattr(origin, "message_id", None)
         if not source_chat or not source_message_id:
@@ -3227,19 +3298,20 @@ async def media_info(message: Message, state: FSMContext):
             logging.warning("Forward source permission check failed: %s", exc)
             return await message.answer("❌ Manba kanalni tekshirib bo'lmadi. Bot shu kanal/guruhda administrator ekanini tekshiring.")
         forwarded_record = {"chat_id": source_chat.id, "message_id": source_message_id}
-        description = (message.caption or "").strip()
-        if message.photo:
-            poster = message.photo[-1].file_id
+        description = message.html_text.strip() if message.caption else ""
     elif message.text and message.text.strip() == "/skip":
         pass
     elif message.photo:
         poster = message.photo[-1].file_id
-        description = (message.caption or "").strip()
+        description = message.html_text.strip() if message.caption else ""
     elif message.text:
-        description = message.text.strip()
+        description = message.html_text.strip()
     else:
         return await message.answer("🖼 Rasm yoki matn yuboring, yoki /skip bosing.")
     await state.update_data(pending_poster=poster, pending_description=description, pending_forward_record=forwarded_record)
+    if poster and description:
+        # Hamma ma'lumot rasm ostida kelgan: qayta so'ramaymiz.
+        return await media_details_save(message, state)
     await state.set_state(Form.media_details)
     await message.answer(
         "📝 Qo‘shimcha ma’lumotlarni quyidagi ko‘rinishda yuboring:\n"
@@ -3256,14 +3328,19 @@ async def media_details_save(message: Message, state: FSMContext):
     saved = await state.get_data()
     raw = (message.text or "").strip()
     fields = {"genres": "", "status": "", "quality": "", "voice": ""}
+    icons = {}
     if raw and raw != "/skip":
         aliases = {"janr": "genres", "genre": "genres", "holati": "status", "status": "status", "sifati": "quality", "sifat": "quality", "quality": "quality", "ovoz": "voice", "voice": "voice", "studio": "voice"}
-        for line in raw.splitlines():
+        for line in custom_emoji_html(message).splitlines():
             if ":" in line:
                 key, value = line.split(":", 1)
-                field = aliases.get(key.strip().casefold())
+                # "✨ Janr" ko'rinishida yozilsa, emoji standart belgi o'rniga qo'yiladi.
+                match = re.match(r"^(.*?)([A-Za-z]+)\s*$", key)
+                field = aliases.get(match.group(2).casefold()) if match else None
                 if field:
                     fields[field] = value.strip()
+                    if match.group(1).strip():
+                        icons[field] = match.group(1).strip()
     code, name = str(saved["new_code"]), str(saved["new_name"])
     data = load_data()
     media_type = saved.get("media_type", "series")
@@ -3272,6 +3349,7 @@ async def media_details_save(message: Message, state: FSMContext):
     data["medias"][code] = {
         "name": name, "description": saved.get("pending_description", ""),
         "poster_file_id": saved.get("pending_poster"), "episodes": ({"1": first_episode} if first_episode else {}), "seasons": seasons,
+        "name_html": saved.get("new_name_html", ""), "icons": icons,
         "created_at": now_ts(), "media_type": media_type, **fields
     }
     save_data(data)
@@ -3289,7 +3367,7 @@ async def notify_content_added(code: str, item: dict):
     seasons = item.get("seasons") or {"1": {"episodes": item.get("episodes", {})}}
     episode_count = sum(len(v.get("episodes", {})) for v in seasons.values() if isinstance(v, dict))
     text = (f"🔥 <b>Premyera!</b>\n\n"
-            f"🎬 Nomi: {item.get('name', 'Nomsiz')}\n"
+            f"🎬 Nomi: {item.get('name_html') or item.get('name', 'Nomsiz')}\n"
             f"Kodi: <code>{code}</code>\n\n"
             f"📥 Barcha qismlar tayyor — hoziroq <code>{code}</code> kodi orqali yuklab oling!👇")
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎬 Tomosha qilish", callback_data=f"show:{code}")]])
@@ -3998,7 +4076,10 @@ async def rename_name(message: Message, state: FSMContext):
         return await message.answer("⛔ Bu amal faqat adminlar uchun.")
     saved = await state.get_data()
     data = load_data()
-    data["medias"][saved["rename_code"]]["name"] = (message.text or "").strip()
+    media = data["medias"][saved["rename_code"]]
+    media["name"] = (message.text or "").strip()
+    name_html = custom_emoji_html(message).strip()
+    media["name_html"] = name_html if "<tg-emoji" in name_html else ""
     save_data(data)
     await state.clear()
     await message.answer("✅ media nomi o'zgartirildi.", reply_markup=admin_menu(message.from_user.id))
@@ -5755,7 +5836,7 @@ async def promo_use(call: CallbackQuery, state: FSMContext):
         return await call.answer()
     await state.clear()
     await state.set_state(Form.promo_enter)
-    await call.message.answer("🎟 Promokodni yozing.\nBekor qilish: /cancel")
+    await send_html(call.message, screen("promo_prompt", name=display_name(call.from_user)))
     await call.answer()
 
 
@@ -5768,19 +5849,19 @@ async def promo_enter(message: Message, state: FSMContext):
     uid = message.from_user.id
     if not get_setting("promo_enabled"):
         await state.clear()
-        return await message.answer("🎟 Promokod funksiyasi o‘chirilgan.", reply_markup=main_menu(uid))
+        return await send_html(message, screen("promo_off", name=display_name(message.from_user)), main_menu(uid))
     code = (message.text or "").strip().upper()
     data = load_data()
     promo = data.get("promocodes", {}).get(code)
     if not promo:
         await state.clear()
-        return await message.answer("❌ Bunday promokod yo‘q.", reply_markup=main_menu(uid))
+        return await send_html(message, screen("promo_invalid", name=display_name(message.from_user)), main_menu(uid))
     if uid in promo["used_by"]:
         await state.clear()
-        return await message.answer("ℹ️ Siz bu promokodni ishlatgansiz.", reply_markup=main_menu(uid))
+        return await send_html(message, screen("promo_used", name=display_name(message.from_user)), main_menu(uid))
     if len(promo["used_by"]) >= promo["max_uses"]:
         await state.clear()
-        return await message.answer("😕 Bu promokodning limiti tugagan.", reply_markup=main_menu(uid))
+        return await send_html(message, screen("promo_finished", name=display_name(message.from_user)), main_menu(uid))
     # Tekshirish va yozish orasida await yo'q: bir kod ikki marta ishlatilib qolmaydi.
     user = data.setdefault("users", {}).setdefault(str(uid), {"id": uid})
     promo["used_by"].append(uid)
@@ -5793,12 +5874,13 @@ async def promo_enter(message: Message, state: FSMContext):
         result = f"💰 Balansingizga {pay_money(promo['value'])} so‘m qo‘shildi."
     save_data(data)
     await state.clear()
-    await message.answer("✅ Promokod qabul qilindi!\n" + result, reply_markup=main_menu(uid))
+    await send_html(message, screen("promo_success", name=display_name(message.from_user), reward=result), main_menu(uid))
 
 
 # ================== OWNER: XABARLARNI TAHRIRLASH ==================
 _SCREEN_SAMPLES = {"link": "https://t.me/example", "admin": "admin", "id": "123", "price": "15 000",
-                   "balance": "50 000", "card": "8600 0000 0000 0000"}
+                   "balance": "50 000", "card": "8600 0000 0000 0000",
+                   "reward": "💰 Balansingizga 5 000 so‘m qo‘shildi."}
 
 
 def _screen_back_kb(key: str):
