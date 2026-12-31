@@ -5361,9 +5361,9 @@ def ai_left(user_id: int) -> int:
     return max(0, ai_limit(user_id) - used)
 
 
-AI_WARNING = ("\n\n⚠️ <b>Diqqat:</b> har bir yuborgan xabaringiz limitdan 1 ta ayiradi. "
+AI_WARNING = ("\n\n<blockquote>⚠️ <b>Diqqat:</b> har bir yuborgan xabaringiz limitdan 1 ta ayiradi. "
               "Kinodan boshqa mavzuda yozsangiz ham, /cancel bossangiz ham limit qaytmaydi. "
-              "Shuning uchun o'ylab yozing.")
+              "Shuning uchun o'ylab yozing.</blockquote>")
 
 
 def ai_count_use(tg_user):
